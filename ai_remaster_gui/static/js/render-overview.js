@@ -42,7 +42,12 @@ function drawGlobal() {
     </section>
   `;
 
-  document.getElementById('globalSource').addEventListener('change', saveGlobal);
+  document.getElementById('globalSource').addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      saveGlobal();
+    }
+  });
   document.getElementById('globalCleanup').addEventListener('change', saveGlobalPipelineOptions);
   document.getElementById('globalStabilize').addEventListener('change', saveGlobalPipelineOptions);
   document.getElementById('globalExpandOutpaint').addEventListener('change', saveGlobalPipelineOptions);
@@ -138,6 +143,7 @@ function overviewSourcePicker(source, global) {
     <label>Source material</label>
     <div class="field-row">
       <input id="globalSource" value="${esc(source)}">
+      <button type="button" onclick="saveGlobal()">Apply source</button>
       <button type="button" onclick="browseGlobalSource()">Browse…</button>
     </div>
     <div class="source-sequence-controls">

@@ -24,6 +24,21 @@ class _Response:
 
 
 class RunPodAPIRequestTests(unittest.TestCase):
+    def test_job_archive_ignores_long_prose_argument(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(runpod_stage, "SOURCE_ITEMS", ()):
+            archive = Path(folder) / "job.zip"
+            runpod_stage.make_job_archive([sys.executable, "--prompt", "A detailed video prompt. " * 60], archive)
+            self.assertTrue(archive.is_file())
+
+    def test_manifest_source_comment_is_included_in_job_assets(self) -> None:
+        with tempfile.TemporaryDirectory(dir=runpod_stage.ROOT) as folder_text:
+            folder = Path(folder_text)
+            source = folder / "source.mkv"
+            source.write_bytes(b"video")
+            manifest = folder / "shots.csv"
+            manifest.write_text(f"# source_video={source.relative_to(runpod_stage.ROOT)}\nenabled,start_frame,end_frame\ntrue,0,250\n")
+            self.assertIn(source, runpod_stage.referenced_manifest_files(manifest))
+
     def test_requests_use_v2_and_bearer_auth(self) -> None:
         with mock.patch.object(runpod_stage.urllib.request, "urlopen", return_value=_Response()) as call:
             runpod_stage.api_request("test-token", "POST", "/pods/pod-1/action", {"action": "stop"})

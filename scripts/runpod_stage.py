@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -269,6 +270,11 @@ def resolve_local(text: str) -> Path | None:
     path = Path(text)
     if not path.is_absolute():
         path = ROOT / path
+    try:
+        path.exists()
+    except OSError:
+        # Command values also include long prose prompts, not just file paths.
+        return None
     return path
 
 
@@ -285,7 +291,14 @@ def referenced_manifest_files(path: Path) -> set[Path]:
     if path.suffix.lower() != ".csv" or not path.is_file():
         return found
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        lines = [line for line in handle if not line.startswith("#")]
+        lines = []
+        for line in handle:
+            if line.startswith("# source_video="):
+                source = resolve_local(line.split("=", 1)[1].strip())
+                if source and source.is_file():
+                    found.add(source)
+            elif not line.startswith("#"):
+                lines.append(line)
     for row in csv.DictReader(lines):
         for value in row.values():
             candidates = [value]
@@ -419,11 +432,12 @@ def run(args: argparse.Namespace) -> int:
                 )
                 token_setup = "trap 'rm -f /tmp/.arp-hf-token' EXIT; export HF_TOKEN=\"$(cat /tmp/.arp-hf-token)\"; "
             payload = encoded_remote_job(args.command, args.expected_output)
+            method = args.command[args.command.index("--method") + 1] if "--method" in args.command else ""
             remote = (
                 token_setup
                 + f"mkdir -p {REMOTE_ROOT} {REMOTE_RUNTIME} && "
                 f"python3 -m zipfile -e /tmp/arp-job.zip {REMOTE_ROOT} && "
-                f"bash {REMOTE_ROOT}/scripts/bootstrap_runpod.sh {REMOTE_RUNTIME} {args.stage} && "
+                f"bash {REMOTE_ROOT}/scripts/bootstrap_runpod.sh {REMOTE_RUNTIME} {shlex.quote(args.stage)} {shlex.quote(method)} && "
                 f"{REMOTE_RUNTIME}/venv/bin/python -u {REMOTE_ROOT}/scripts/runpod_remote_job.py {payload}"
             )
             subprocess.run([*ssh_base(key, host, port), remote], check=True)

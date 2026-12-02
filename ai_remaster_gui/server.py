@@ -175,6 +175,7 @@ from .cache import cache_state, delete_cache_category, delete_cache_file, human_
 from . import stage_stamps
 from .runtime_settings import APP_VERSION, canonical_intermediate_profile, default_qwen_workflow, default_settings, load_settings, qwen_masked_workflow_for, qwen_workflow_for
 from .system_status import flashvsr_hardware_warning, system_status
+from .worker_status import worker_status, invalidate_worker_status
 from .media import (
     aspect_preview,
     aspect_preview_at,
@@ -1056,6 +1057,11 @@ class PipelineApp:
                 "audio_stems": self.audio_stems_state() if view == "audio" else [],
                 "cache": cache,
                 "system_status": system_status(),
+                "worker_status": worker_status(settings_snapshot.get("cloud", {})),
+                "execution_target": "runpod" if stage_uses_runpod(
+                    self.running_stage_key if running else view,
+                    settings_snapshot.get(self.running_stage_key if running else view, {}),
+                ) else "local",
                 "running": running,
                 "running_stage": self.running_stage,
                 "running_reference": {
@@ -2813,6 +2819,16 @@ class PipelineApp:
             threading.Thread(target=self._collect_output_guide_edit, args=(resolve(output), source), daemon=True).start()
         return True, f"Started guide edit preview for chunk {chunk_index + 1}, guide {guide_index + 1}.", output
 
+    def _log_worker_output(self, line: str) -> None:
+        message = line.rstrip()
+        self.log.append(message)
+        match = re.match(r"^(?:RunPod worker: |Created RunPod Pod )([a-z0-9]{8,64})(?: \(|;)", message)
+        if match:
+            cloud = self.settings.setdefault("cloud", {})
+            if cloud.get("runpod_pod_id") != match[1]:
+                cloud["runpod_pod_id"] = match[1]
+                self.save()
+
     def _collect_output_guide_edit(self, output: Path, source: Path) -> None:
         """Collect a guide edit preview and normalize the Qwen result to the editor image size."""
         assert self.process and self.process.stdout
@@ -2820,19 +2836,7 @@ class PipelineApp:
         try:
             for line in self.process.stdout:
                 with self.lock:
-                    message = line.rstrip()
-                    self.log.append(message)
-                    # The worker persists this to disk as soon as a Pod is allocated. Mirror
-                    # it into live state too, otherwise post-stage hydration could save the
-                    # older blank value over it before the next cloud phase.
-                    if message.startswith("RunPod worker: "):
-                        pod_id = message.removeprefix("RunPod worker: ").split(" (", 1)[0].strip()
-                        if pod_id:
-                            self.settings.setdefault("cloud", {})["runpod_pod_id"] = pod_id
-                    elif message.startswith("Created RunPod Pod "):
-                        pod_id = message.removeprefix("Created RunPod Pod ").split(";", 1)[0].strip()
-                        if pod_id and pod_id != "<unknown>":
-                            self.settings.setdefault("cloud", {})["runpod_pod_id"] = pod_id
+                    self._log_worker_output(line)
             code = self.process.wait()
         finally:
             self._stop_console_progress_reporter(stop_progress, reporter)
@@ -2860,7 +2864,7 @@ class PipelineApp:
         try:
             for line in self.process.stdout:
                 with self.lock:
-                    self.log.append(line.rstrip())
+                    self._log_worker_output(line)
             code = self.process.wait()
         finally:
             self._stop_console_progress_reporter(stop_progress, reporter)
@@ -2933,7 +2937,7 @@ class PipelineApp:
         try:
             for line in self.process.stdout:
                 with self.lock:
-                    self.log.append(line.rstrip())
+                    self._log_worker_output(line)
             code = self.process.wait()
         finally:
             self._stop_console_progress_reporter(stop_progress, reporter)
@@ -2976,37 +2980,40 @@ class PipelineApp:
         if finish:
             finish()
 
-    def stop(self) -> None:
+    def stop(self) -> dict:
         with self.lock:
+            cloud = self.settings.get("cloud", {})
+            api_key = runpod_api_key(cloud)
+            pod_id = str(cloud.get("runpod_pod_id", "")).strip()
             if self.process and self.process.poll() is None:
-                stage_values = self.settings.get(self.running_stage_key, {})
-                cloud = self.settings.get("cloud", {})
-                stop_cloud = (
-                    stage_uses_runpod(self.running_stage_key, stage_values)
-                    and str(cloud.get("runpod_idle_minutes", "0")) in {"", "0"}
-                    and bool(runpod_api_key(cloud))
-                    and bool(cloud.get("runpod_pod_id", "").strip())
-                )
                 terminate_process_tree(self.process)
-                if stop_cloud:
-                    api_key = runpod_api_key(cloud)
-                    pod_id = cloud["runpod_pod_id"]
-                    def stop_cloud_worker() -> None:
-                        try:
-                            stop_runpod_pod(api_key, pod_id)
-                            self.log.append(f"Stopped RunPod {pod_id} to end GPU billing.")
-                        except Exception as exc:
-                            self.log.append(f"Warning: could not stop RunPod {pod_id}: {exc}")
-                    threading.Thread(target=stop_cloud_worker, daemon=True).start()
                 release_keep_awake()
                 self.log.append("Stop requested.")
+        # Explicit Stop/Quit always stops the saved worker, even between stages
+        # or with keep-alive enabled. Wait for the API response before quitting.
+        if pod_id:
+            try:
+                if not api_key:
+                    raise RuntimeError("RunPod API key is unavailable")
+                stop_runpod_pod(api_key, pod_id)
+                invalidate_worker_status(pod_id)
+                message = f"RunPod {pod_id} stopped. Disk retained; storage charges continue."
+                self.log.append(message)
+            except Exception as exc:
+                message = f"Could not stop RunPod {pod_id}: {exc}. Check the RunPod console; GPU billing may continue."
+                self.log.append(message)
+                return {"ok": False, "message": message}
+        return {"ok": True}
 
-    def stop_for_quit(self) -> None:
+    def stop_for_quit(self) -> dict:
         # Quitting: refuse new stages (so a Run All queue can't relaunch) and kill the
         # one in flight, so nothing is left running and the launching shell gets its prompt back.
         self.quitting = True
         self.log.append("Quitting ARP.")
-        self.stop()
+        result = self.stop()
+        if not result["ok"]:
+            self.quitting = False
+        return result
 
 
 APP = PipelineApp()

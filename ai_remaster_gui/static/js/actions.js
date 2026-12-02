@@ -2153,7 +2153,12 @@ async function runAll() {
 }
 
 async function stopRun() {
-  await postJson('/api/stop', {});
+  try {
+    const result = await postJson('/api/stop', {});
+    if (!result.ok) alert(result.message || 'Could not stop the worker. Check RunPod.');
+  } catch {
+    alert('Could not verify the stop request. Check the RunPod console; GPU billing may continue.');
+  }
   refresh(true);
 }
 
@@ -2186,9 +2191,18 @@ async function quitArp() {
 
   quitting = true; // Stop the polling loop so it does not spam errors as the server goes away.
   try {
-    await postJson('/api/quit', {});
+    const result = await postJson('/api/quit', {});
+    if (!result.ok) {
+      quitting = false;
+      alert(result.message || 'Could not stop the worker. ARP is still open.');
+      refresh(true);
+      return;
+    }
   } catch {
-    // The server closes its socket while shutting down; a dropped request here is expected.
+    quitting = false;
+    alert('Could not verify shutdown. Check the RunPod console before assuming the GPU stopped.');
+    refresh(true);
+    return;
   }
   showQuitScreen();
   // Browsers only let scripts close windows they opened, so window.close() is often ignored;

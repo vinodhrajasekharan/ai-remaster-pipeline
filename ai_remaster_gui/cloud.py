@@ -8,6 +8,8 @@ bundle may contain the selected route, but never the keys used to execute it.
 
 from pathlib import Path
 import os
+import time
+import urllib.error
 import urllib.request
 
 from .config import ROOT, SCRIPTS, SETTINGS_FILE
@@ -88,7 +90,20 @@ def wrap_master_command(command: list[str], outputs: list[str], profile: str) ->
 
 
 def stop_runpod_pod(api_key: str, pod_id: str) -> None:
-    """Best-effort billing stop used when the GUI force-stops a cloud subprocess."""
+    """Request a worker stop, including when it is idle between GUI stages."""
+    import json
+
+    headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+    try:
+        request = urllib.request.Request(f"https://api.runpod.io/v2/pods/{pod_id}", headers=headers)
+        with urllib.request.urlopen(request, timeout=10) as response:
+            pod = json.load(response)
+        if pod.get("status") in {"EXITED", "TERMINATED"}:
+            return
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return  # The worker was already deleted in the RunPod console.
+        raise
     request = urllib.request.Request(
         f"https://api.runpod.io/v2/pods/{pod_id}/action",
         data=b'{"action":"stop"}',
@@ -100,8 +115,22 @@ def stop_runpod_pod(api_key: str, pod_id: str) -> None:
             "User-Agent": "AI-Remaster-Pipeline/1.0",
         },
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with urllib.request.urlopen(request, timeout=15) as response:
         response.read()
+    for attempt in range(5):
+        request = urllib.request.Request(f"https://api.runpod.io/v2/pods/{pod_id}", headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                pod = json.load(response)
+            if pod.get("status") in {"EXITED", "TERMINATED"}:
+                return
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return
+            raise
+        if attempt < 4:
+            time.sleep(1)
+    raise RuntimeError("Stop was accepted but the worker has not confirmed it stopped yet")
 
 
 def runpod_api_key(cloud: dict[str, str]) -> str:

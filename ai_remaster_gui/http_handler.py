@@ -393,8 +393,7 @@ class Handler(BaseHTTPRequestHandler):
             ok, message = state.APP.run_upscale_preview()
             self.send_json({"ok": ok, "message": message})
         elif parsed.path == "/api/stop":
-            state.APP.stop()
-            self.send_json({"ok": True})
+            self.send_json(state.APP.stop())
         elif parsed.path == "/api/quit":
             # Kill any running stage, answer, then stop the server so the launching shell
             # returns to its prompt with nothing left running. Answer before shutdown so
@@ -402,9 +401,10 @@ class Handler(BaseHTTPRequestHandler):
             # than at module load because lifecycle imports http_handler (a cycle).
             from .lifecycle import request_quit
 
-            state.APP.stop_for_quit()
-            self.send_json({"ok": True})
-            request_quit(self.server)
+            result = state.APP.stop_for_quit()
+            self.send_json(result)
+            if result["ok"]:
+                request_quit(self.server)
         elif parsed.path == "/api/shot-scrub":
             self._send_result("Shot scrub", lambda: {
                 **extract_reference_frame(

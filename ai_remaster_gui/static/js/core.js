@@ -143,20 +143,33 @@ function renderSignature() {
 function updateSystemStatus() {
   const el = document.getElementById('systemStatus');
   if (!el) return;
-  const status = (state && state.system_status) || {};
+  const worker = (state && state.worker_status) || {};
+  const remote = state && state.execution_target === 'runpod';
+  const status = remote ? (worker.metrics || {}) : ((state && state.system_status) || {});
   const cuda = status.cuda || {};
   const cpu = status.cpu || {};
   const gpu = status.gpu || {};
   const ram = status.ram || {};
   const vram = status.vram || {};
-  const cudaTone = cuda.available ? (cuda.warning ? 'warn' : 'ok') : 'bad';
+  const cudaTone = cuda.available ? (cuda.warning ? 'warn' : 'ok') : (remote ? 'unknown' : 'bad');
   const badges = [
-    statusBadge('CUDA', cuda.capability || (cuda.available ? 'Yes' : 'No'), cudaTone, statusDetail(cuda)),
+    statusBadge('Compute', remote ? 'RunPod' : 'Local', 'unknown', remote ? 'Metrics sampled from the RunPod worker every 15 seconds' : 'Metrics from this computer'),
+    statusBadge('CUDA', cuda.capability || (cuda.available ? 'Yes' : (remote ? 'Unknown' : 'No')), cudaTone, statusDetail(cuda)),
     utilizationBadge(cpu, 'CPU'),
     utilizationBadge(gpu, 'GPU'),
-    memoryBadge(ram),
-    memoryBadge(vram),
+    memoryBadge(ram, 'RAM'),
+    memoryBadge(vram, 'VRAM'),
   ];
+  if (worker.id) {
+    const tone = worker.connected ? 'ok' : (worker.status === 'RUNNING' ? 'warn' : 'unknown');
+    const url = `https://console.runpod.io/pods?id=${encodeURIComponent(worker.id)}`;
+    badges.unshift(`<a class="status-badge ${tone}" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc([worker.gpu_name, worker.hostname, worker.data_center, worker.detail].filter(Boolean).join(' | '))}"><span>RunPod ${esc(worker.status || 'Unknown')}</span><strong>${esc(worker.id)}</strong></a>`);
+    badges.push(statusBadge('Connection', worker.connected ? 'Connected' : (worker.status === 'RUNNING' ? 'Unavailable' : worker.status || 'Unknown'), tone, worker.detail || worker.hostname || 'Waiting for worker telemetry'));
+    if (remote && worker.gpu_name) badges.push(statusBadge('Machine', worker.gpu_name, tone, [worker.hostname, worker.data_center].filter(Boolean).join(' | ')));
+  }
+  for (const button of document.querySelectorAll('button[onclick="stopRun()"], button[onclick="quitArp()"]')) {
+    button.title = worker.id ? 'Stops the job and requests a RunPod worker stop. Retains disk; storage charges continue.' : 'Stops local processing';
+  }
   if (cuda.warning) badges.push(statusBadge('FlashVSR', 'Unsupported', 'warn', cuda.warning));
   el.innerHTML = badges.join('');
   updateStickyOffsets();
@@ -166,16 +179,16 @@ function statusBadge(name, value, tone, title) {
   return `<span class="status-badge ${tone}" title="${esc(title || '')}"><span>${esc(name)}</span><strong>${esc(value)}</strong></span>`;
 }
 
-function memoryBadge(item) {
-  const text = item && item.label ? String(item.label) : 'Unknown';
+function memoryBadge(item, fallbackName = 'Memory') {
+  const text = item && item.label ? String(item.label) : `${fallbackName} Unknown`;
   const match = text.match(/^(\S+)\s+(.+)$/);
-  const percent = Number(item && item.percent);
+  const percent = item && item.percent != null ? Number(item.percent) : NaN;
   const tone = Number.isFinite(percent) ? (percent >= 90 ? 'bad' : percent >= 75 ? 'warn' : 'ok') : 'unknown';
   return statusBadge(match ? match[1] : 'Memory', match ? match[2] : text, tone, statusDetail(item || {}));
 }
 
 function utilizationBadge(item, fallbackName) {
-  const percent = Number(item && item.percent);
+  const percent = item && item.percent != null ? Number(item.percent) : NaN;
   const tone = Number.isFinite(percent) ? (percent >= 95 ? 'bad' : percent >= 80 ? 'warn' : 'ok') : 'unknown';
   return statusBadge((item && item.name) || fallbackName, Number.isFinite(percent) ? `${Math.round(percent)}%` : 'Unknown', tone, statusDetail(item || {}));
 }

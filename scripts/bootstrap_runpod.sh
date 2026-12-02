@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Avoid thousands of bytecode writes on the network-backed persistent disk.
+# Python can compile modules in memory when they are first imported.
+export PIP_NO_COMPILE=1
+export PYTHONDONTWRITEBYTECODE=1
 
 RUNTIME="${1:-/workspace/arp-runtime}"
 STAGE="${2:-all}"
+METHOD="${3:-}"
 ROOT=/workspace/ai-remaster-pipeline
 VENV="$RUNTIME/venv"
 COMFY="$RUNTIME/ComfyUI"
@@ -39,6 +44,9 @@ if [[ ! -f "$CORE_STAMP" ]]; then
   # keeps custom/older images working when they do not provide CUDA 13 themselves.
   python3 -m venv --system-site-packages "$VENV"
   "$VENV/bin/python" -m pip install --upgrade pip wheel setuptools
+  # The bare CUDA image may omit NumPy. Install it before importing torch for
+  # the runtime check, otherwise torch emits a misleading setup warning.
+  "$VENV/bin/python" -m pip install numpy
   if "$VENV/bin/python" -c 'import sys, torch; cuda = str(torch.version.cuda or ""); sys.exit(0 if torch.__version__.startswith("2.9.1+") and cuda.startswith("13.") and torch.cuda.is_available() else 1)'; then
     # Match the versions bundled by runpod/pytorch:*cu1300-torch291*.  Installing
     # the unpinned latest torchvision would make pip replace torch 2.9.1 and pull
@@ -77,7 +85,9 @@ for name in "${required_nodes[@]}"; do
     # installer (including the current ComfyUI/Kornia LTX fixes).  Prefer them to
     # an unpinned upstream HEAD so local and cloud renders use identical nodes.
     rm -rf "$COMFY/custom_nodes/$name"
-    cp -a "$bundled_node" "$COMFY/custom_nodes/$name"
+    # RunPod's persistent filesystem may reject chmod/chown from root. These
+    # Python nodes need their contents, not archived Unix ownership metadata.
+    cp -R --no-preserve=mode,ownership,timestamps "$bundled_node" "$COMFY/custom_nodes/$name"
   fi
   if [[ ! -f "$node_stamp" ]]; then
     [[ -d "$COMFY/custom_nodes/$name" ]] || git clone --depth 1 "${NODES[$name]}" "$COMFY/custom_nodes/$name"
@@ -86,12 +96,60 @@ for name in "${required_nodes[@]}"; do
   fi
 done
 
+# CMNET2 executes directly rather than through a ComfyUI node, so the node's
+# lazy checkpoint downloader never runs. Match the Windows installer's model.
+if [[ "$STAGE" == "colour" && "$METHOD" == "cmnet2" ]]; then
+  MODEL_DIR="$ROOT/vendor/cmnet2/weights"
+  MODEL_NAME=DINOv2FeatureV6_LocalAtten_s2_154000.pth
+  mkdir -p "$MODEL_DIR"
+  if [[ ! -s "$MODEL_DIR/$MODEL_NAME" ]]; then
+    curl --fail --location --retry 2 \
+      "https://github.com/dan64/cmnet2/releases/download/v1.0.0/$MODEL_NAME" \
+      --output "$MODEL_DIR/$MODEL_NAME.partial"
+    mv "$MODEL_DIR/$MODEL_NAME.partial" "$MODEL_DIR/$MODEL_NAME"
+  fi
+fi
+
 # This node ships with ARP itself, so refresh it on every job even when the much slower
 # environment/model bootstrap has already been cached on the persistent volume.
 rm -rf "$COMFY/custom_nodes/ComfyUI-ARP"
-cp -a "$ROOT/vendor/comfyui_custom_nodes/ComfyUI-ARP" "$COMFY/custom_nodes/ComfyUI-ARP"
+cp -R --no-preserve=mode,ownership,timestamps "$ROOT/vendor/comfyui_custom_nodes/ComfyUI-ARP" "$COMFY/custom_nodes/ComfyUI-ARP"
 
 COMFY_PID=""
+# Newly installed/refreshed custom nodes are only discovered at startup. This
+# Pod is a sequential ARP worker; restart only its exact managed ComfyUI script.
+"$VENV/bin/python" - "$COMFY/main.py" <<'PY'
+import os, signal, sys, time
+from pathlib import Path
+target = sys.argv[1]
+found = []
+for proc in Path('/proc').iterdir():
+    if not proc.name.isdigit():
+        continue
+    try:
+        argv = (proc / 'cmdline').read_bytes().split(b'\0')
+        argv = [part.decode() for part in argv if part]
+        args = argv[1:]
+        if args and args[0] == '-u':
+            args = args[1:]
+        if args and args[0] == target:
+            pid = int(proc.name)
+            os.kill(pid, signal.SIGTERM)
+            found.append(pid)
+    except (OSError, UnicodeError):
+        continue
+if found:
+    print('Restarting managed ComfyUI to load worker custom nodes...', flush=True)
+    for _ in range(50):
+        if not any(Path('/proc', str(pid)).exists() for pid in found):
+            break
+        time.sleep(.1)
+    for pid in found:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+PY
 if ! curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1; then
   nohup "$VENV/bin/python" "$COMFY/main.py" --listen 127.0.0.1 --port 8188 --output-directory "$COMFY/output" >"$RUNTIME/comfyui.log" 2>&1 &
   COMFY_PID="$!"

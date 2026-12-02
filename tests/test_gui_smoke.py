@@ -95,6 +95,40 @@ def fake_section_trim(commands: list[list[str]], release: threading.Event | None
 
 
 class GuiSmokeTests(unittest.TestCase):
+    def test_explicit_stop_stops_idle_keepalive_worker(self) -> None:
+        worker = mock.Mock()
+        worker.lock = threading.RLock()
+        worker.process = None
+        worker.settings = {"cloud": {"runpod_pod_id": "worker123456", "runpod_idle_minutes": "1"}}
+        worker.log = []
+        with (mock.patch.object(server, "runpod_api_key", return_value="test-key"),
+              mock.patch.object(server, "stop_runpod_pod") as stop,
+              mock.patch.object(server, "invalidate_worker_status")):
+            result = server.PipelineApp.stop(worker)
+        stop.assert_called_once_with("test-key", "worker123456")
+        self.assertTrue(result["ok"])
+
+    def test_quit_stays_open_when_worker_stop_fails(self) -> None:
+        worker = mock.Mock()
+        worker.log = []
+        worker.stop.return_value = {"ok": False, "message": "API unavailable"}
+        result = server.PipelineApp.stop_for_quit(worker)
+        self.assertFalse(result["ok"])
+        self.assertFalse(worker.quitting)
+
+    def test_worker_log_remembers_new_pod_without_overwriting_other_settings(self) -> None:
+        worker = mock.Mock()
+        worker.log = []
+        worker.settings = {"cloud": {"runpod_pod_id": "oldworker123", "runpod_idle_minutes": "1"}}
+        server.PipelineApp._log_worker_output(worker, "Created RunPod Pod newworker123; waiting for SSH.\n")
+        self.assertEqual(worker.settings["cloud"]["runpod_pod_id"], "newworker123")
+        self.assertEqual(worker.settings["cloud"]["runpod_idle_minutes"], "1")
+        worker.save.assert_called_once_with()
+        server.PipelineApp._log_worker_output(worker, "RunPod worker: newworker123 (running)\n")
+        server.PipelineApp._log_worker_output(worker, "Installing dependencies\n")
+        worker.save.assert_called_once_with()
+        self.assertEqual(worker.log[-1], "Installing dependencies")
+
     @classmethod
     def setUpClass(cls) -> None:
         # Isolate the suite from the developer's live .ai_remaster_gui.json regardless of how it is
