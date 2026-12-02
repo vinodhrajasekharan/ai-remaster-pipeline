@@ -563,7 +563,7 @@ function boundaryFrameCard({ manifest, row, idx }, edge) {
 }
 
 function colourSegmentCard(context) {
-  const { row, idx, enabled, colorReady, colorUrl } = context;
+  const { row, idx, enabled } = context;
   const start = Math.max(0, Number(row.start) || 0).toFixed(3);
   const end = Math.max(0, Number(row.end) || 0).toFixed(3);
   const expectedVideos = (state.expected_outputs && state.expected_outputs.colour) || [];
@@ -573,25 +573,52 @@ function colourSegmentCard(context) {
     ...expectedVideos,
   ].filter(Boolean);
   const colourVideo = candidateVideos.find(path => outputExists('colour', path)) || '';
+  const colourRunning = state.running && state.running_stage === 'Colorization';
   const projectMethod = settings('colour').method || 'deepexemplar';
   // A shot can use its own colour method (e.g. one the project's method leaves grey); blank follows the Colour tab.
   const method = row.colour_method || projectMethod;
-  const status = enabled ? (colorReady ? `Ready for ${colorizationLabel(method)}` : 'Missing color reference') : 'Disabled in manifest';
+  const references = row.reference_items?.length ? row.reference_items : [row];
+  const singleReference = ['deepexemplar', 'colormnet', 'both'].includes(method);
+  const usedReferences = singleReference ? references.slice(0, 1) : references;
+  const readyReferences = usedReferences.filter(item => item.color_reference && item.color_reference_mtime).length;
+  const status = enabled
+    ? `${readyReferences}/${usedReferences.length} references ready for ${colorizationLabel(method)}`
+    : 'Disabled in manifest';
+  const usage = singleReference
+    ? `${colorizationLabel(method)} uses Reference 1 only. Additional references are shown but not sent to this method.`
+    : method === 'cmnet2'
+      ? `CMNET2 uses all ${references.length} references as visual memory, not forced color keyframes.`
+      : `${colorizationLabel(method)} uses all ${references.length} references for this shot.`;
 
   return `
     <article class="shot-card" data-shot-card-mode="colour" data-shot-card-index="${idx}">
       ${shotSummary(context, `<p class="shot-empty">${status}</p>`)}
-      <div>
-        <label>Color reference</label>
-        ${colorReady ? `<img src="${colorUrl}" alt="">` : missingImage('Image not present')}
+      <div class="colour-reference-set">
+        <label>Color references (${references.length})</label>
+        <div class="colour-reference-grid">
+          ${references.map((item, referenceIndex) => {
+            const frame = Number(item.selected_frame ?? row.start_frame ?? 0);
+            const opening = frame === Number(row.start_frame || 0);
+            const ready = item.color_reference && item.color_reference_mtime;
+            const used = !singleReference || referenceIndex === 0;
+            const url = ready ? media(item.color_reference) + '&t=' + item.color_reference_mtime : '';
+            const title = `Reference ${referenceIndex + 1} · Frame ${frame}`;
+            return `<figure class="colour-reference-item${used ? '' : ' reference-unused'}">
+              ${ready ? `<button type="button" class="colour-reference-preview" onclick="openImageModal(${jsArg(url)},${jsArg(title)})" aria-label="Inspect ${esc(title)}"><img src="${esc(url)}" alt="${esc(title)}"></button>` : missingImage('Reference missing')}
+              <figcaption><strong>Reference ${referenceIndex + 1}</strong><span>Frame ${frame} · ${esc(item.selected_label || row.selected_label || '')}</span><span>${used ? (opening ? 'Used · opening frame' : 'Used') : `Not used by ${esc(colorizationLabel(method))}`}</span></figcaption>
+            </figure>`;
+          }).join('')}
+        </div>
+        <button type="button" onclick="selectTab('references')">Manage references</button>
       </div>
       <div>
-        <label>Colorized shot video</label>
+        <label>${colourRunning ? 'Previous output (new run in progress)' : 'Colorized shot video'}</label>
         ${colourVideo ? `<video src="${mediaClip(colourVideo, start, end, 'colour_' + idx)}" controls preload="metadata"></video>` : missingImage('Video not present')}
+        ${colourVideo ? '<p class="shot-time">Last saved output. Guide changes appear here after a new run finishes.</p>' : ''}
       </div>
       <div>
         <label>Segment</label>
-        <p class="shot-time">${esc(colorizationLabel(method))} uses this reference for the selected shot range.</p>
+        <p class="shot-time">${esc(usage)}</p>
       </div>
       ${shotColourMethodHtml(context.manifest, row, projectMethod)}
       ${method === 'ltx' ? ltxShotControlsHtml(context.manifest, row) : ''}
@@ -679,7 +706,7 @@ function referenceCard(context) {
       <div class="reference-shot-workspace">
         <div class="reference-use-note">
           <strong>Reference frames</strong>
-          <span>CMNET2 and OpenAI Cloud use every reference frame. ColorMNet and Deep Exemplar use Reference 1 only.</span>
+          <span>CMNET2 uses every reference as visual memory. LTX and MiniMax H3 use frame guides; OpenAI Cloud uses reference images. ColorMNet and Deep Exemplar use Reference 1 only.</span>
         </div>
         <div class="reference-anchor-grid">
           ${items.map(item => referenceAnchorCard(manifest, row, idx, item)).join('')}
