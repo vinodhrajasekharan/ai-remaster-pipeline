@@ -131,7 +131,7 @@ from .file_dialogs import (
 )
 from .console_log import ConsoleLog
 from .cpu_limit import cpu_limit_percent, limit_cpu_on_windows
-from .cloud import high_memory_gpu_types, stage_uses_runpod, stop_runpod_pod, wrap_runpod_command
+from .cloud import high_memory_gpu_types, stage_uses_runpod, stop_runpod_pod, wrap_runpod_command, runpod_api_key
 from .image_sequences import parse_image_paths, prepare_image_sequence, sequence_state
 from .lifecycle import (
     create_server,
@@ -2250,7 +2250,7 @@ class PipelineApp:
             or (stage_key == "references" and values.get("method", "qwen") != "openai")
             or stage_key == "upscale"
         )
-        if uses_runpod and not self.settings.get("cloud", {}).get("runpod_api_key", "").strip():
+        if uses_runpod and not runpod_api_key(self.settings.get("cloud", {})):
             return False, "Add your RunPod API key in Settings before selecting RunPod compute."
         if needs_comfy:
             ok, message = ensure_comfy_available_for_stage(stage.title)
@@ -2984,12 +2984,12 @@ class PipelineApp:
                 stop_cloud = (
                     stage_uses_runpod(self.running_stage_key, stage_values)
                     and str(cloud.get("runpod_idle_minutes", "0")) in {"", "0"}
-                    and bool(cloud.get("runpod_api_key", "").strip())
+                    and bool(runpod_api_key(cloud))
                     and bool(cloud.get("runpod_pod_id", "").strip())
                 )
                 terminate_process_tree(self.process)
                 if stop_cloud:
-                    api_key = cloud["runpod_api_key"]
+                    api_key = runpod_api_key(cloud)
                     pod_id = cloud["runpod_pod_id"]
                     def stop_cloud_worker() -> None:
                         try:

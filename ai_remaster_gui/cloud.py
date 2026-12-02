@@ -7,6 +7,7 @@ bundle may contain the selected route, but never the keys used to execute it.
 """
 
 from pathlib import Path
+import os
 import urllib.request
 
 from .config import ROOT, SCRIPTS, SETTINGS_FILE
@@ -89,8 +90,8 @@ def wrap_master_command(command: list[str], outputs: list[str], profile: str) ->
 def stop_runpod_pod(api_key: str, pod_id: str) -> None:
     """Best-effort billing stop used when the GUI force-stops a cloud subprocess."""
     request = urllib.request.Request(
-        f"https://rest.runpod.io/v1/pods/{pod_id}/stop",
-        data=b"{}",
+        f"https://api.runpod.io/v2/pods/{pod_id}/action",
+        data=b'{"action":"stop"}',
         method="POST",
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -101,6 +102,11 @@ def stop_runpod_pod(api_key: str, pod_id: str) -> None:
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         response.read()
+
+
+def runpod_api_key(cloud: dict[str, str]) -> str:
+    """Allow 1Password-injected credentials without saving them in GUI settings."""
+    return str(cloud.get("runpod_api_key", "") or os.environ.get("RUNPOD_API_KEY", "")).strip()
 
 
 def is_workspace_path(path: Path) -> bool:

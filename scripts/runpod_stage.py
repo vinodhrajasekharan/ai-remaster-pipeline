@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -27,7 +28,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 REMOTE_ROOT = "/workspace/ai-remaster-pipeline"
 REMOTE_RUNTIME = "/workspace/arp-runtime"
-RUNPOD_API = "https://rest.runpod.io/v1"
+RUNPOD_API = "https://api.runpod.io/v2"
 SOURCE_ITEMS = (
     "ai_remaster_gui", "scripts", "vendor/comfyui_custom_nodes", "workflows",
     "wrappers", "requirements.txt", "VERSION",
@@ -84,30 +85,42 @@ def ensure_ssh_key() -> tuple[Path, str]:
 
 
 def create_pod(args: argparse.Namespace, public_key: str) -> dict[str, Any]:
+    gpu_types = [item.strip() for item in args.gpu_types.split(",") if item.strip()]
+    if not gpu_types:
+        raise ValueError("Select at least one RunPod GPU type.")
+    # v2 takes one GPU ID. Select from the configured preferences before the
+    # non-idempotent create call; never retry an ambiguous creation failure.
+    gpu_id = gpu_types[0]
+    if len(gpu_types) > 1:
+        available: set[str] = set()
+        path = "/catalog/gpus?product=POD&include=AVAILABILITY"
+        while path:
+            catalog = api_request(args.api_key, "GET", path)
+            for gpu in catalog.get("gpus", []):
+                if gpu.get("secure") and gpu.get("availability") in {"HIGH", "MEDIUM", "LOW"}:
+                    available.add(gpu["id"])
+            pagination = catalog.get("pagination", {})
+            cursor = pagination.get("nextCursor")
+            if pagination.get("hasNextPage") and not cursor:
+                raise RuntimeError("RunPod GPU catalog omitted its next-page cursor.")
+            path = ("/catalog/gpus?product=POD&include=AVAILABILITY&cursor="
+                    + urllib.parse.quote(str(cursor), safe="")) if pagination.get("hasNextPage") else ""
+        gpu_id = next((item for item in gpu_types if item in available), "")
+        if not gpu_id:
+            raise RuntimeError("No configured GPU has advertised capacity; no worker was created.")
     payload: dict[str, Any] = {
         "name": "AI Remaster Pipeline",
-        "imageName": args.image,
-        "gpuCount": 1,
-        "gpuTypeIds": [item.strip() for item in args.gpu_types.split(",") if item.strip()],
-        # Availability priority is important for long-running media work: a stopped Pod's
-        # original host may be full when the next stage begins.  RunPod can choose whichever
-        # compatible card is actually free instead of failing on the first item in the list.
-        "gpuTypePriority": "availability",
-        "cloudType": "SECURE",
-        "computeType": "GPU",
-        "interruptible": False,
-        "containerDiskInGb": 50,
-        "volumeInGb": int(args.volume_gb),
-        "volumeMountPath": "/workspace",
+        "image": args.image,
+        "gpu": {"id": gpu_id, "count": 1, "minCudaVersion": "13.0"},
+        "cloud": "SECURE",
+        "disk": 50,
+        "mounts": {"persistent": {"size": int(args.volume_gb), "path": "/workspace"}},
         "ports": ["22/tcp", "8188/http"],
-        "supportPublicIp": True,
-        "globalNetworking": True,
-        "allowedCudaVersions": ["13.0"],
+        "startSsh": True,
         "env": {"PUBLIC_KEY": public_key, "SSH_PUBLIC_KEY": public_key, "ARP_CUDA_VERSION": "13.0"},
     }
     if args.network_volume_id:
-        payload["networkVolumeId"] = args.network_volume_id
-        payload.pop("volumeInGb", None)
+        payload["mounts"] = {"network": [{"volumeId": args.network_volume_id, "path": "/workspace"}]}
     pod = api_request(args.api_key, "POST", "/pods", payload)
     print(f"Created RunPod Pod {pod.get('id', '<unknown>')}; CUDA 13 secure cloud requested.", flush=True)
     return pod
@@ -134,11 +147,12 @@ def ensure_network_volume(args: argparse.Namespace) -> None:
     if size < 50:
         raise RuntimeError("RunPod network storage must be at least 50 GB for the ARP runtime.")
     payload = {
-        "dataCenterId": args.data_center_id,
+        "dataCenter": args.data_center_id,
         "name": "AI Remaster Pipeline",
         "size": size,
+        "type": "STANDARD",
     }
-    volume = api_request(args.api_key, "POST", "/networkvolumes", payload)
+    volume = api_request(args.api_key, "POST", "/network-volumes", payload)
     volume_id = str(volume.get("id") or "").strip()
     if not volume_id:
         raise RuntimeError("RunPod created network storage but did not return its volume ID.")
@@ -153,9 +167,13 @@ def ensure_network_volume(args: argparse.Namespace) -> None:
 
 
 def pod_ready(pod: dict[str, Any]) -> tuple[str, int] | None:
-    address = str(pod.get("publicIp") or "").strip()
-    mappings = pod.get("portMappings") or {}
-    port = mappings.get("22") or mappings.get(22)
+    if pod.get("status") != "RUNNING":
+        return None
+    direct = (pod.get("ssh") or {}).get("direct") or {}
+    address = str(direct.get("host") or "").strip()
+    port = direct.get("port")
+    if direct.get("username", "root") != "root":
+        raise RuntimeError("ARP requires a root direct SSH endpoint for file transfers.")
     if address and port:
         return address, int(port)
     return None
@@ -164,14 +182,9 @@ def pod_ready(pod: dict[str, Any]) -> tuple[str, int] | None:
 def wait_for_pod(args: argparse.Namespace, public_key: str) -> tuple[dict[str, Any], str, int]:
     pod = api_request(args.api_key, "GET", f"/pods/{args.pod_id}") if args.pod_id else {}
     if pod and args.network_volume_id:
-        # Current REST responses expose the attachment as networkVolumeId.  Keep
-        # accepting the older nested GraphQL-style shape for saved configurations.
-        attached = str(
-            pod.get("networkVolumeId")
-            or (pod.get("networkVolume") or {}).get("id")
-            or ""
-        )
-        if attached != args.network_volume_id:
+        attached = {mount.get("volumeId") for mount in (pod.get("mounts") or {}).get("network", [])
+                    if mount.get("path") == "/workspace"}
+        if args.network_volume_id not in attached:
             print(
                 f"Saved Pod {args.pod_id} does not use the selected portable volume; "
                 "creating a replacement while preserving the old Pod and its data.",
@@ -182,17 +195,23 @@ def wait_for_pod(args: argparse.Namespace, public_key: str) -> tuple[dict[str, A
     if not pod:
         pod = create_pod(args, public_key)
     pod_id = str(pod.get("id") or args.pod_id)
+    if not pod_id or pod_id == "None":
+        raise RuntimeError("RunPod did not return a worker ID.")
+    args.pod_id = pod_id
+    remember_pod_id(pod_id, getattr(args, "settings_file", ""))
     deadline = time.monotonic() + 900
     start_retry_at = 0.0
     while time.monotonic() < deadline:
         ready = pod_ready(pod)
         if ready:
             return pod, ready[0], ready[1]
-        status = pod.get("desiredStatus") or pod.get("status") or "starting"
+        status = pod.get("status") or "PROVISIONING"
+        if status in {"ERROR", "TERMINATED"}:
+            raise RuntimeError(f"RunPod {pod_id} entered terminal state {status}.")
         if str(status).upper() in {"STOPPED", "EXITED"} and time.monotonic() >= start_retry_at:
             print(f"Starting saved RunPod Pod {pod_id}...", flush=True)
             try:
-                api_request(args.api_key, "POST", f"/pods/{pod_id}/start")
+                api_request(args.api_key, "POST", f"/pods/{pod_id}/action", {"action": "start"})
             except RuntimeError as exc:
                 if "not enough free gpus" not in str(exc).lower():
                     raise
@@ -377,12 +396,11 @@ def run(args: argparse.Namespace) -> int:
         raise RuntimeError("No ARP stage command was supplied to the RunPod runner.")
     ensure_network_volume(args)
     key, public_key = ensure_ssh_key()
-    pod, host, port = wait_for_pod(args, public_key)
-    pod_id = str(pod.get("id") or args.pod_id)
-    remember_pod_id(pod_id, args.settings_file)
-    print(f"RunPod worker: {pod_id} ({host}:{port})", flush=True)
-    wait_for_ssh(key, host, port)
     try:
+        pod, host, port = wait_for_pod(args, public_key)
+        pod_id = str(pod["id"])
+        print(f"RunPod worker: {pod_id} ({host}:{port})", flush=True)
+        wait_for_ssh(key, host, port)
         with tempfile.TemporaryDirectory(prefix="arp-runpod-") as folder_text:
             folder = Path(folder_text)
             archive = folder / "job.zip"
@@ -434,9 +452,16 @@ def run(args: argparse.Namespace) -> int:
                     if sidecar.is_file():
                         shutil.copy2(sidecar, Path(str(local_output) + suffix))
     finally:
-        if args.idle_minutes <= 0:
-            print(f"Stopping RunPod {pod_id} to end GPU billing...", flush=True)
-            api_request(args.api_key, "POST", f"/pods/{pod_id}/stop")
+        if args.idle_minutes <= 0 and args.pod_id:
+            print(f"Stopping RunPod {args.pod_id} to end GPU billing...", flush=True)
+            active_error = sys.exc_info()[1]
+            try:
+                api_request(args.api_key, "POST", f"/pods/{args.pod_id}/action", {"action": "stop"})
+            except Exception as stop_error:
+                if active_error is None:
+                    raise
+                active_error.add_note(f"Could not stop RunPod {args.pod_id}: {stop_error}")
+                print(f"WARNING: RunPod {args.pod_id} could not be stopped; check its billing state.", flush=True)
     print(f"Downloaded {len(args.expected_output)} expected output(s) from RunPod {pod_id}.", flush=True)
     if args.idle_minutes > 0:
         print(f"RunPod {pod_id} remains running by request; stop it from the RunPod console when finished.", flush=True)
