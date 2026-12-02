@@ -14,12 +14,12 @@ import importlib
 import cv2
 
 # Check for cv2.ximgproc.createFastGlobalSmootherFilter and attempt installation if needed.
-if not hasattr(cv2.ximgproc, 'createFastGlobalSmootherFilter'):
+if not hasattr(getattr(cv2, 'ximgproc', None), 'createFastGlobalSmootherFilter'):
     print("cv2.ximgproc.createFastGlobalSmootherFilter not found. Attempting to install opencv-contrib-python...")
     try:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "opencv-contrib-python"])
         importlib.reload(cv2)
-        if hasattr(cv2.ximgproc, 'createFastGlobalSmootherFilter'):
+        if hasattr(getattr(cv2, 'ximgproc', None), 'createFastGlobalSmootherFilter'):
             print("Installation successful and function is now available.")
         else:
             print("Installation attempted, but function is still unavailable. Please install or upgrade opencv-contrib-python (e.g., 'pip install --upgrade opencv-contrib-python') and restart ComfyUI.")

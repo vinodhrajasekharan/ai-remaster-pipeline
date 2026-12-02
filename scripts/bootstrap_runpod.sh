@@ -80,6 +80,9 @@ mkdir -p "$COMFY/custom_nodes"
 for name in "${required_nodes[@]}"; do
   bundled_node="$ROOT/vendor/comfyui_custom_nodes/$name"
   node_stamp="$RUNTIME/.arp-node-${name}-v2"
+  if [[ "$name" == "reference-video-colorization" ]]; then
+    node_stamp="$RUNTIME/.arp-node-${name}-v3"
+  fi
   if [[ -d "$bundled_node" ]]; then
     # ARP's bundled copies carry the same compatibility fixes used by the Windows
     # installer (including the current ComfyUI/Kornia LTX fixes).  Prefer them to
@@ -92,6 +95,14 @@ for name in "${required_nodes[@]}"; do
   if [[ ! -f "$node_stamp" ]]; then
     [[ -d "$COMFY/custom_nodes/$name" ]] || git clone --depth 1 "${NODES[$name]}" "$COMFY/custom_nodes/$name"
     [[ -f "$COMFY/custom_nodes/$name/requirements.txt" ]] && "$VENV/bin/pip" install -r "$COMFY/custom_nodes/$name/requirements.txt"
+    if [[ "$name" == "reference-video-colorization" ]]; then
+      # Both OpenCV wheels can provide cv2; ensure the contrib smoother used by
+      # Deep Exemplar is present after all dependency installs have finished.
+      if ! "$VENV/bin/python" -c 'import cv2; assert hasattr(getattr(cv2, "ximgproc", None), "createFastGlobalSmootherFilter")'; then
+        "$VENV/bin/pip" install --force-reinstall --no-deps opencv-contrib-python
+      fi
+      "$VENV/bin/python" -c 'import matplotlib, numba, cv2; assert hasattr(cv2.ximgproc, "createFastGlobalSmootherFilter")'
+    fi
     touch "$node_stamp"
   fi
 done
@@ -155,8 +166,35 @@ if ! curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1; then
   COMFY_PID="$!"
 fi
 
+check_colour_node() {
+  local required_type=""
+  [[ "$STAGE" == "colour" ]] || return 0
+  case "$METHOD" in
+    deepexemplar) required_type=DeepExColorVideoNode ;;
+    colormnet) required_type=ColorMNetVideo ;;
+    *) return 0 ;;
+  esac
+  if ! "$VENV/bin/python" - "$required_type" <<'PY'
+import json, sys, urllib.request
+required = sys.argv[1]
+with urllib.request.urlopen('http://127.0.0.1:8188/object_info/' + required, timeout=20) as response:
+    nodes = json.load(response)
+if required not in nodes:
+    raise SystemExit('Colorizer node did not import: ' + required)
+print('Verified ComfyUI colorizer node: ' + required, flush=True)
+PY
+  then
+    echo "Colorizer import failed. Worker ComfyUI startup log follows:"
+    tail -n 120 "$RUNTIME/comfyui.log"
+    return 1
+  fi
+}
+
 for _ in $(seq 1 300); do
-  curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1 && exit 0
+  if curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1; then
+    check_colour_node
+    exit 0
+  fi
   if [[ -n "$COMFY_PID" ]] && ! kill -0 "$COMFY_PID" >/dev/null 2>&1; then
     echo "ComfyUI exited during startup; recent log output:" >&2
     tail -n 120 "$RUNTIME/comfyui.log" >&2 || true

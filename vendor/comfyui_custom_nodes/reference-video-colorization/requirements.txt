@@ -11,6 +11,9 @@ Pillow>=9.5.0
 scikit-image>=0.21.0
 opencv-python>=4.8.0
 einops>=0.7.0
+# Imported by the original Deep Exemplar utilities at module load time.
+matplotlib
+numba
 
 # ColorMNet specific dependencies
 # Note: These need to be installed separately via git

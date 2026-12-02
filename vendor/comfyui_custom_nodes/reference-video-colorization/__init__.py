@@ -100,54 +100,28 @@ except Exception as e:
     print(f"[ColorMNet] WARNING: Error checking dependencies: {e}")
     missing_git_deps = []
 
-# Import nodes
-try:
-    # Import new ColorMNet nodes
-    from .nodes import NODE_CLASS_MAPPINGS as ColorMNet_Mappings
-    from .nodes import NODE_DISPLAY_NAME_MAPPINGS as ColorMNet_Display_Mappings
+# Register each implementation independently. A missing optional dependency in
+# one implementation must not hide the other model from ComfyUI.
+NODE_CLASS_MAPPINGS = {}
+NODE_DISPLAY_NAME_MAPPINGS = {}
+NODE_IMPORT_ERRORS = {}
 
-    # Import original Deep Exemplar nodes
-    from .DeepExemplarColorizationNodes import NODE_CLASS_MAPPINGS as DeepEx_Mappings
+
+def register_node_family(module_name, label):
     try:
-        from .DeepExemplarColorizationNodes import NODE_DISPLAY_NAME_MAPPINGS as DeepEx_Display_Mappings
-    except ImportError:
-        # If display names not defined, use class names
-        DeepEx_Display_Mappings = {k: k for k in DeepEx_Mappings.keys()}
+        module = importlib.import_module("." + module_name, __name__)
+        mappings = module.NODE_CLASS_MAPPINGS
+        display = getattr(module, "NODE_DISPLAY_NAME_MAPPINGS", {key: key for key in mappings})
+        NODE_CLASS_MAPPINGS.update(mappings)
+        NODE_DISPLAY_NAME_MAPPINGS.update(display)
+    except Exception as exc:
+        NODE_IMPORT_ERRORS[label] = str(exc)
+        print(f"[ColorMNet] ERROR: Could not load {label}: {exc}")
+        import traceback
+        traceback.print_exc()
 
-    # Combine both sets of nodes
-    NODE_CLASS_MAPPINGS = {}
-    NODE_DISPLAY_NAME_MAPPINGS = {}
 
-    # Add ColorMNet nodes with clear names
-    NODE_CLASS_MAPPINGS.update(ColorMNet_Mappings)
-    NODE_DISPLAY_NAME_MAPPINGS.update(ColorMNet_Display_Mappings)
-
-    # Add Deep Exemplar nodes with clear names
-    NODE_CLASS_MAPPINGS.update(DeepEx_Mappings)
-    NODE_DISPLAY_NAME_MAPPINGS.update(DeepEx_Display_Mappings)
-
-    __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
-
-    # Version info
-    __version__ = "2.0.0"
-    __author__ = "ColorMNet ComfyUI Integration"
-
-    print(f"[ColorMNet] Loaded v{__version__}")
-    print("[ColorMNet] License: CC BY-NC-SA 4.0 (Non-commercial use only)")
-    print("[ColorMNet] Available nodes:")
-    print("[ColorMNet]   NEW: ColorMNetVideo, ColorMNetImage")
-    print("[ColorMNet]   ORIGINAL: DeepExColorImageNode, DeepExColorVideoNode")
-
-    if missing_git_deps:
-        print(f"[ColorMNet] Note: {len(missing_git_deps)} optional dependencies will auto-install on first use")
-
-except Exception as e:
-    print(f"[ColorMNet] ERROR: Failed to load nodes: {e}")
-    print(f"[ColorMNet] Check the error above and verify installation")
-    import traceback
-    traceback.print_exc()
-
-    # Provide empty mappings so ComfyUI doesn't crash
-    NODE_CLASS_MAPPINGS = {}
-    NODE_DISPLAY_NAME_MAPPINGS = {}
-    __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
+register_node_family("nodes", "ColorMNet")
+register_node_family("DeepExemplarColorizationNodes", "Deep Exemplar")
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
+print(f"[ColorMNet] Available nodes: {', '.join(sorted(NODE_CLASS_MAPPINGS)) or 'none'}")
