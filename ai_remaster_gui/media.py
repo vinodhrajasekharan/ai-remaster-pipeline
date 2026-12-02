@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
@@ -833,9 +834,10 @@ def media_clip_path(source: Path, start: float, end: float, key: str = "") -> Pa
     if target.exists() and target.stat().st_size > 0:
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_suffix(".partial.mp4")
-    if partial.exists():
-        partial.unlink()
+    # Browsers can request the same shot concurrently (metadata, playback and
+    # seek). Each encoder needs its own temporary file: unlinking a shared
+    # partial breaks another encoder's MP4 faststart pass.
+    partial = target.with_name(f"{target.stem}.{uuid.uuid4().hex}.partial.mp4")
     command = [
         ffmpeg,
         "-y",
