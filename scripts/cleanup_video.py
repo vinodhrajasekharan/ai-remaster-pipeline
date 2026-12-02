@@ -85,6 +85,7 @@ def cleanup_identity(source: Path, args: argparse.Namespace) -> dict[str, Any]:
         devignette=args.devignette,
         dearchive=args.dearchive,
         dearchive_height=args.dearchive_height,
+        watermark_mask_sha256=file_fingerprint(resolve_path(args.watermark_mask))["sha256"] if getattr(args, "watermark_mask", "") else "",
     )
 
 
@@ -688,7 +689,23 @@ def ai_mask_signature(source: Path, args: argparse.Namespace, width: int, height
         "width": width,
         "height": height,
         "sensitivity": float(args.scratch_sensitivity),
+        "detect_scratches": bool(args.ai_descratch),
+        "watermark_mask_sha256": file_fingerprint(resolve_path(args.watermark_mask))["sha256"] if getattr(args, "watermark_mask", "") else "",
     }
+
+
+def load_watermark_mask(path_text: str, info: dict[str, Any], width: int, height: int):
+    import cv2
+    if not path_text:
+        return None
+    path = resolve_path(path_text)
+    mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if mask is None:
+        raise FileNotFoundError(f"Could not read watermark mask: {path}")
+    if mask.shape != (int(info["height"]), int(info["width"])):
+        raise ValueError("Watermark mask must match the original source frame dimensions.")
+    mask = cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST)
+    return (mask >= 128).astype('uint8') * 255
 
 
 def prepare_ai_descratch_input(
@@ -703,6 +720,7 @@ def prepare_ai_descratch_input(
     import numpy as np
 
     width, height = ai_descratch_dimensions(info, args.ai_descratch_height)
+    watermark_mask = load_watermark_mask(getattr(args, "watermark_mask", ""), info, width, height)
     fps = float(info.get("fps") or 24.0)
     frames = int(info.get("frames") or 0)
     prepared = work_dir / f"ai_input_{width}x{height}.mkv"
@@ -757,7 +775,9 @@ def prepare_ai_descratch_input(
             ok, frame = capture.read()
             if not ok:
                 break
-            frame_mask = ai_scratch_mask(frame, args.scratch_sensitivity)
+            frame_mask = ai_scratch_mask(frame, args.scratch_sensitivity) if args.ai_descratch else np.zeros((height, width), dtype=np.uint8)
+            if watermark_mask is not None:
+                frame_mask = cv2.bitwise_or(frame_mask, watermark_mask)
             selected += int(np.count_nonzero(frame_mask))
             mask_bgr = cv2.cvtColor(frame_mask, cv2.COLOR_GRAY2BGR)
             encoder.stdin.write(mask_bgr.tobytes())
@@ -1039,7 +1059,8 @@ def prepare_ai_descratch(
         raw_chunks.append(normalized)
         print(f"AI DeScratch chunk {index + 1}/{len(ranges)} complete.", flush=True)
     stitched = work_dir / f"ai_propainter_stitched_v{AI_DESCRATCH_VERSION}_{width}x{height}.mkv"
-    stitch_chunks(ffmpeg, raw_chunks, ranges, stitched, fps, args.force, args.intermediate_profile)
+    restitch = args.force or (stitched.is_file() and count_video_packets(ffmpeg, stitched) != total_frames)
+    stitch_chunks(ffmpeg, raw_chunks, ranges, stitched, fps, restitch, args.intermediate_profile)
     if int(probe_video(stitched).get("frames") or 0) < total_frames:
         raise RuntimeError("AI DeScratch stitched output is shorter than the source.")
     composite = work_dir / "ai_descratch_composite.mkv"
@@ -1256,7 +1277,7 @@ def run_signature(source: Path, workflow: Path, args: argparse.Namespace, info: 
             "width": int(info["width"]), "height": int(info["height"]),
             "fps": float(info.get("fps") or 24.0), "frames": int(info.get("frames") or 0),
         },
-        "ai_descratch_version": AI_DESCRATCH_VERSION if args.ai_descratch else 0,
+        "ai_descratch_version": AI_DESCRATCH_VERSION if args.ai_descratch or getattr(args, "watermark_mask", "") else 0,
         "devignette_version": DEVIGNETTE_VERSION if args.devignette else 0,
         "chunk_seconds": args.chunk_seconds,
         "overlap_frames": args.overlap_frames,
@@ -1338,6 +1359,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Clean archive footage with the LTX 2.3 Dearchive IC-LoRA.")
     parser.add_argument("--source", required=True)
     parser.add_argument("--output")
+    parser.add_argument("--watermark-mask", default="", help="Source-sized PNG: white areas are inpainted with ProPainter; black areas retain source pixels.")
     parser.add_argument("--workflow", default=str(DEFAULT_WORKFLOW))
     parser.add_argument(
         "--ai-descratch",
@@ -1448,8 +1470,8 @@ def main() -> int:
     comfy_output_root = resolve_path(args.comfy_output_root) if args.comfy_output_root else comfy_dir / "output"
     if not source.is_file():
         raise FileNotFoundError(f"Clean Up source video not found: {source}")
-    if not (args.ai_descratch or args.devignette or args.dearchive):
-        raise ValueError("Select at least one Clean Up operation: AI DeScratch, DeVignette, or Dearchive.")
+    if not (args.ai_descratch or args.watermark_mask or args.devignette or args.dearchive):
+        raise ValueError("Select a Clean Up operation or a watermark mask.")
     print(
         "Clean Up operations: "
         f"AI DeScratch={'on' if args.ai_descratch else 'off'}, "
@@ -1483,7 +1505,7 @@ def main() -> int:
     work_dir = ROOT / ".cache" / "cleanup_chunks" / f"{safe_stem(source.name)}_{identity_key}"
     repaired_source = prepare_devignette(ffmpeg, source, work_dir, info, args)
     scratch_mask_preview: Path | None = None
-    if args.ai_descratch:
+    if args.ai_descratch or args.watermark_mask:
         if not (comfy_dir / "main.py").is_file():
             raise FileNotFoundError(f"ComfyUI main.py not found: {comfy_dir / 'main.py'}")
         repaired_source, scratch_mask_preview = prepare_ai_descratch(

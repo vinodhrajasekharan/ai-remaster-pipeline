@@ -152,8 +152,13 @@ function updateSystemStatus() {
   const ram = status.ram || {};
   const vram = status.vram || {};
   const cudaTone = cuda.available ? (cuda.warning ? 'warn' : 'ok') : (remote ? 'unknown' : 'bad');
+  const workerUrl = worker.id ? `https://console.runpod.io/pods?id=${encodeURIComponent(worker.id)}` : '';
+  const connectionTone = worker.connected ? 'ok' : (worker.status === 'RUNNING' ? 'warn' : 'unknown');
+  const computeBadge = remote && workerUrl
+    ? `<a class="status-badge ${connectionTone}" href="${esc(workerUrl)}" target="_blank" rel="noopener noreferrer" title="${esc([worker.id, worker.status, worker.hostname, worker.data_center, worker.detail].filter(Boolean).join(' | '))}"><span>Compute</span><strong><span aria-label="${worker.connected ? 'Connected' : 'Not connected'}" style="color:${worker.connected ? '#75d6b9' : '#ffd27d'}">●</span> RunPod</strong></a>`
+    : statusBadge('Compute', remote ? 'RunPod' : 'Local', 'unknown', remote ? 'Waiting for RunPod worker' : 'Metrics from this computer');
   const badges = [
-    statusBadge('Compute', remote ? 'RunPod' : 'Local', 'unknown', remote ? 'Metrics sampled from the RunPod worker every 15 seconds' : 'Metrics from this computer'),
+    computeBadge,
     statusBadge('CUDA', cuda.capability || (cuda.available ? 'Yes' : (remote ? 'Unknown' : 'No')), cudaTone, statusDetail(cuda)),
     utilizationBadge(cpu, 'CPU'),
     utilizationBadge(gpu, 'GPU'),
@@ -161,11 +166,20 @@ function updateSystemStatus() {
     memoryBadge(vram, 'VRAM'),
   ];
   if (worker.id) {
-    const tone = worker.connected ? 'ok' : (worker.status === 'RUNNING' ? 'warn' : 'unknown');
-    const url = `https://console.runpod.io/pods?id=${encodeURIComponent(worker.id)}`;
-    badges.unshift(`<a class="status-badge ${tone}" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc([worker.gpu_name, worker.hostname, worker.data_center, worker.detail].filter(Boolean).join(' | '))}"><span>RunPod ${esc(worker.status || 'Unknown')}</span><strong>${esc(worker.id)}</strong></a>`);
-    badges.push(statusBadge('Connection', worker.connected ? 'Connected' : (worker.status === 'RUNNING' ? 'Unavailable' : worker.status || 'Unknown'), tone, worker.detail || worker.hostname || 'Waiting for worker telemetry'));
-    if (remote && worker.gpu_name) badges.push(statusBadge('Machine', worker.gpu_name, tone, [worker.hostname, worker.data_center].filter(Boolean).join(' | ')));
+    if (!remote) badges.push(`<a class="status-badge ${connectionTone}" href="${esc(workerUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(worker.id)}"><span>RunPod</span><strong>${esc(worker.status || 'Unknown')}</strong></a>`);
+    if (remote && worker.gpu_name) badges.push(statusBadge('Machine', worker.gpu_name, connectionTone, [worker.hostname, worker.data_center].filter(Boolean).join(' | ')));
+    const cost = worker.cost || {};
+    if (Number.isFinite(cost.active_hourly_compute_usd)) badges.push(statusBadge('GPU rate', `$${cost.active_hourly_compute_usd.toFixed(2)}/h`, 'unknown', cost.detail));
+    if (Number.isFinite(cost.session_compute_estimate_usd)) badges.push(statusBadge('Session', `≈$${cost.session_compute_estimate_usd.toFixed(2)}`, 'unknown', cost.detail));
+    badges.push(statusBadge('Reported', cost.has_records && Number.isFinite(cost.reported_total_usd) ? `$${cost.reported_total_usd.toFixed(2)}` : 'Pending', 'unknown', 'Provider-posted compute + disk total for this pod. May lag behind live usage.'));
+    const projection = (state && state.video_projection) || {};
+    const duration = seconds => seconds >= 3600 ? `${(seconds / 3600).toFixed(1)}h` : `${Math.ceil(seconds / 60)}m`;
+    if (projection.complete) {
+      badges.push(statusBadge('Video ETA', `${duration(projection.seconds_low)}–${duration(projection.seconds_high)}`, 'unknown', projection.detail));
+      if (Number.isFinite(projection.compute_usd_low) && Number.isFinite(projection.compute_usd_high)) badges.push(statusBadge('Video GPU', `≈$${projection.compute_usd_low.toFixed(2)}–$${projection.compute_usd_high.toFixed(2)}`, 'unknown', projection.detail));
+    } else {
+      badges.push(statusBadge('Video ETA', 'Calibrating', 'unknown', `Waiting for matching benchmarks: ${(projection.missing || []).join(', ') || 'video metadata'}. Estimates exclude storage and reference generation.`));
+    }
   }
   for (const button of document.querySelectorAll('button[onclick="stopRun()"], button[onclick="quitArp()"]')) {
     button.title = worker.id ? 'Stops the job and requests a RunPod worker stop. Retains disk; storage charges continue.' : 'Stops local processing';

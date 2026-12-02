@@ -55,6 +55,7 @@ STAGES = (
         (
             ("compute", "Compute", "select:local|runpod", "local"),
             ("ai_descratch", "AI DeScratch (ProPainter)", "checkbox", "false"),
+            ("watermark_mask", "Watermark removal mask (source-sized PNG)", "file", ""),
             ("scratch_sensitivity", "Scratch detection sensitivity", "range:0|1|0.05", "0.65"),
             ("scratch_mask_dilate", "Scratch mask expansion", "range:0|12|1", "3"),
             ("ai_descratch_height", "AI DeScratch resolution", "select:540|720|1080|source", "720"),

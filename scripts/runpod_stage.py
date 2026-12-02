@@ -35,6 +35,7 @@ SOURCE_ITEMS = (
     "wrappers", "requirements.txt", "VERSION",
 )
 PATH_FLAGS = {
+    "--watermark-mask",
     "--source", "--input", "--output", "--manifest", "--outpainted", "--colorized",
     "--custom-mask", "--frame-masks",
     "--source-video", "--output-manifest", "--workflow", "--qwen-workflow",

@@ -14,6 +14,15 @@ import runpod_stage
 
 
 class WorkerStatusTests(unittest.TestCase):
+    def test_live_cost_is_estimated_separately_from_delayed_billing(self):
+        pod = {"status":"RUNNING", "cost": .60, "runtime":{"uptime":1800}, "gpu":{}}
+        reported = {"records":[], "metadata":{"totals":{"totalAmount":0}}}
+        with (mock.patch.object(status, '_BILLING', {}),
+              mock.patch.object(runpod_stage, 'api_request', side_effect=[pod, reported])):
+            data = status.probe_worker('test-key', 'worker123456')
+        self.assertAlmostEqual(data['cost']['session_compute_estimate_usd'], .30)
+        self.assertFalse(data['cost']['has_records'])
+
     def test_stop_does_not_claim_success_while_worker_remains_running(self):
         responses = [io.BytesIO(b'{"status":"RUNNING"}'), io.BytesIO(b'{}')]
         responses.extend(io.BytesIO(b'{"status":"RUNNING"}') for _ in range(5))

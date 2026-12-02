@@ -233,6 +233,7 @@ def cleanup_identity(
     devignette: bool = False,
     dearchive: bool = True,
     dearchive_height: int | str = 720,
+    watermark_mask_sha256: str = "",
 ) -> dict:
     """Identity for an archive clean-up render.
 
@@ -248,7 +249,9 @@ def cleanup_identity(
         "devignette": bool(devignette),
         "dearchive": bool(dearchive),
     }
-    if ai_descratch:
+    if watermark_mask_sha256:
+        identity["watermark_mask_sha256"] = watermark_mask_sha256
+    if ai_descratch or watermark_mask_sha256:
         identity.update({
             "ai_model": "propainter",
             "ai_height": str(ai_descratch_height),

@@ -49,6 +49,8 @@ function sourceInfoHtml(info) {
 // Help text shown under stage fields. Keys are "<stage>.<field>" with a bare
 // "<field>" fallback for keys that are unique across stages.
 const FIELD_DESCRIPTIONS = {
+  'cleanup.watermark_mask':
+    'A PNG matching the original frame size. White areas are reconstructed with ProPainter in every frame; black areas retain the source. Works independently of automatic scratch detection. Disable Dearchive if you only want watermark removal.',
   'cleanup.ai_descratch':
     'Detect only scratch-shaped damage, reconstruct those masked pixels across neighbouring frames with ProPainter, and composite them back over the untouched source. Runs after DeVignette and before Dearchive. ProPainter is licensed for non-commercial use only.',
   'cleanup.scratch_sensitivity':

@@ -176,6 +176,7 @@ from . import stage_stamps
 from .runtime_settings import APP_VERSION, canonical_intermediate_profile, default_qwen_workflow, default_settings, load_settings, qwen_masked_workflow_for, qwen_workflow_for
 from .system_status import flashvsr_hardware_warning, system_status
 from .worker_status import worker_status, invalidate_worker_status
+from .execution_costs import record_success, video_projection
 from .media import (
     aspect_preview,
     aspect_preview_at,
@@ -1019,6 +1020,7 @@ class PipelineApp:
             aspect_preview, aspect_preview_frame = aspect_preview_frame_for_settings(settings_snapshot) if outpaint_ready else (source_media["aspect_preview"], 0)
             outpaint_chunks = outpaint_chunks_state(settings_snapshot) if outpaint_ready else {"manifest": "", "rows": []}
             cache = cache_state() if view == "cache" else {}
+            remote_worker = worker_status(settings_snapshot.get("cloud", {}))
             payload = {
                 "root": str(ROOT),
                 "version": APP_VERSION,
@@ -1057,7 +1059,8 @@ class PipelineApp:
                 "audio_stems": self.audio_stems_state() if view == "audio" else [],
                 "cache": cache,
                 "system_status": system_status(),
-                "worker_status": worker_status(settings_snapshot.get("cloud", {})),
+                "worker_status": remote_worker,
+                "video_projection": video_projection(settings_snapshot, source_media["info"], section, remote_worker),
                 "execution_target": "runpod" if stage_uses_runpod(
                     self.running_stage_key if running else view,
                     settings_snapshot.get(self.running_stage_key if running else view, {}),
@@ -1822,6 +1825,7 @@ class PipelineApp:
             values,
             (
                 "repair_device", "scratch_sensitivity", "scratch_mask_dilate",
+                "watermark_mask",
                 "ai_descratch_height", "ai_chunk_frames", "dearchive_height", "chunk_seconds",
                 "overlap_frames", "source_fidelity", "prompt", "negative_prompt",
                 "lora_strength", "seed",
@@ -2216,10 +2220,11 @@ class PipelineApp:
         values = self.settings[stage_key]
         if stage_key == "cleanup" and not (
             is_true(values, "ai_descratch")
+            or bool(values.get("watermark_mask"))
             or is_true(values, "devignette")
             or is_true(values, "dearchive", "true")
         ):
-            return False, "Select at least one Clean Up operation: AI DeScratch, DeVignette, or Dearchive."
+            return False, "Select a Clean Up operation or a watermark mask."
         missing = [key for key in stage.required if not values.get(key)]
         if stage_key in {"cleanup", "stabilize", "outpaint"} and not self.settings.get("global", {}).get("source"):
             missing = ["source material on the Global tab"]
@@ -2252,7 +2257,7 @@ class PipelineApp:
         needs_comfy = not uses_runpod and (
             stage_key in {"outpaint", "audio"}
             or (stage_key == "colour" and values.get("method", "deepexemplar") not in {"openai", "cmnet2"})
-            or (stage_key == "cleanup" and is_true(values, "dearchive", "true"))
+            or (stage_key == "cleanup" and (is_true(values, "dearchive", "true") or is_true(values, "ai_descratch") or bool(values.get("watermark_mask"))))
             or (stage_key == "references" and values.get("method", "qwen") != "openai")
             or stage_key == "upscale"
         )
@@ -2274,6 +2279,10 @@ class PipelineApp:
             self.running_stage_key = stage.key
             self.run_started_at = time.time()
             cmd = self.command_for(stage_key)
+            metrics_settings = json.loads(json.dumps(self.settings))
+            self.run_metrics_context = (stage_key, metrics_settings,
+                self.source_media_state(metrics_settings.get("global", {}).get("source", ""))["info"],
+                source_section_state(metrics_settings))
             # Video-producing stages consume the intermediate profile directly.  Do not
             # add a post-stage transcode here: that would create an avoidable extra lossy
             # generation after the stage has already written the selected codec.
@@ -2933,9 +2942,16 @@ class PipelineApp:
 
     def _collect_output(self, stage_key: str, launch_stamp: str = "") -> None:
         assert self.process and self.process.stdout
+        metrics_context = getattr(self, "run_metrics_context", None)
+        work_started_at = None
+        performed_work = False
         stop_progress, reporter = self._start_console_progress_reporter()
         try:
             for line in self.process.stdout:
+                if line.startswith("Remote command:"):
+                    work_started_at = time.time()
+                if line.startswith(("CMNET2 frames", "Queued ComfyUI prompt:", "Queued AI DeScratch ProPainter job")):
+                    performed_work = True
                 with self.lock:
                     self._log_worker_output(line)
             code = self.process.wait()
@@ -2948,6 +2964,12 @@ class PipelineApp:
                 with self.lock:
                     self.log.append(f"Could not record {stage_key} inputs; Run Whole Remaster will run it again: {exc}")
         with self.lock:
+            if code == 0 and performed_work and work_started_at and metrics_context and metrics_context[0] == stage_key:
+                try:
+                    _, settings, info, section = metrics_context
+                    record_success(stage_key, settings, info, section, worker_status(settings.get("cloud", {})), time.time() - work_started_at)
+                except Exception as exc:
+                    self.log.append(f"Could not save timing benchmark: {exc}")
             self.log.append(f"Process finished with exit code {code}.")
             release_keep_awake()
             self.running_stage = ""
@@ -3264,6 +3286,7 @@ def cleanup_output_for(source_text: str, values: dict[str, str]) -> str:
         devignette=is_true(values, "devignette"),
         dearchive=is_true(values, "dearchive", "true"),
         dearchive_height=values.get("dearchive_height", "720"),
+        watermark_mask_sha256=hashlib.sha256(resolve(values["watermark_mask"]).read_bytes()).hexdigest() if values.get("watermark_mask") and resolve(values["watermark_mask"]).is_file() else "",
     )
     return rel(ROOT / "intermediate" / "cleaned" / aid.artifact_name(aid.source_word(source.name), "cleanup", ident, "mkv"))
 

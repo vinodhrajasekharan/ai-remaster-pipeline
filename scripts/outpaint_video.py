@@ -3372,7 +3372,8 @@ def make_crossfade_piece(ffmpeg: str, first: Path, first_start: int, second: Pat
     graph = (
         f"[0:v]trim=start_frame={first_start}:end_frame={first_start + frame_count},setpts=N/({fps:.8f}*TB),format=yuv444p10le[a];"
         f"[1:v]trim=start_frame=0:end_frame={frame_count},setpts=N/({fps:.8f}*TB),format=yuv444p10le[b];"
-        f"[a][b]blend=all_expr='A*(1-(N+0.5)/{frame_count})+B*((N+0.5)/{frame_count})',fps={fps:.8f},setsar=1[v]"
+        f"[a][b]blend=all_expr='A*(1-(N+0.5)/{frame_count})+B*((N+0.5)/{frame_count})',"
+        f"tpad=stop_mode=clone:stop=1,fps={fps:.8f},trim=end_frame={frame_count},setsar=1[v]"
     )
     subprocess.run([ffmpeg, "-y", "-i", str(first), "-i", str(second), "-filter_complex", graph, "-map", "[v]", "-an", "-frames:v", str(frame_count), "-r", f"{fps:.8f}", "-fps_mode", "cfr", *intermediate_codec_args(intermediate_profile, fast=True), *container_args(str(target), intermediate_profile), str(target)], check=True)
 

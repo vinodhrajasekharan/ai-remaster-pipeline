@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 from .cloud import runpod_api_key
 from .config import ROOT, SCRIPTS
@@ -16,6 +17,7 @@ from .system_status import memory_payload, utilization_payload
 _LOCK = threading.Lock()
 _CACHE: dict = {}
 _PENDING: set[str] = set()
+_BILLING: dict = {}
 POLL_SECONDS = 15
 
 # Use the image's Python, so status works even while the worker venv is installing.
@@ -60,6 +62,30 @@ def probe_worker(key: str, pod_id: str) -> dict:
         "data_center": str(pod.get("dataCenterId", "")),
         "sampled_at": time.time(),
     }
+    rate = float(pod.get("cost") or 0)
+    uptime = float((pod.get("runtime") or {}).get("uptime") or 0)
+    result["cost"] = {
+        "hourly_compute_usd": rate,
+        "active_hourly_compute_usd": rate if status == "RUNNING" else 0,
+        "session_seconds": uptime if status == "RUNNING" else None,
+        "session_compute_estimate_usd": rate * uptime / 3600 if status == "RUNNING" else None,
+        "detail": "Compute estimate from this session's uptime and current rate; storage is additional. Provider billing may be delayed.",
+    }
+    billing = _BILLING.get(pod_id, {})
+    if time.monotonic() - billing.get("at", 0) >= 60:
+        try:
+            query = {"podId": pod_id, "bucketSize": "day"}
+            if pod.get("createdAt"):
+                query["startTime"] = pod["createdAt"]
+            response = api_request(key, "GET", "/billing/pods?" + urllib.parse.urlencode(query))
+            totals = response.get("metadata", {}).get("totals", {})
+            billing = {"at": time.monotonic(), "reported_total_usd": totals.get("totalAmount"),
+                       "reported_compute_usd": totals.get("gpuAmount"), "reported_disk_usd": totals.get("diskAmount"),
+                       "has_records": bool(response.get("records"))}
+        except Exception:
+            billing = {"at": time.monotonic(), "unavailable": True}
+        _BILLING[pod_id] = billing
+    result["cost"].update({k: v for k, v in billing.items() if k != "at"})
     ready = pod_ready(pod)
     ssh_key = ROOT / ".cache" / "runpod" / "id_ed25519"
     if ready and ssh_key.is_file():
